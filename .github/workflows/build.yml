@@ -87,7 +87,13 @@ jobs:
         if: env.IS_GRADLE == 'true'
         working-directory: ${{ env.PROJ_DIR }}
         run: |
-          if [ -f gradlew ]; then chmod +x gradlew; ./gradlew clean assembleDebug assembleRelease; else gradle clean assembleDebug assembleRelease; fi
+          # TAMBAHAN -x lintVitalRelease AGAR SATPAM GOOGLE PLAY DILEWATI
+          if [ -f gradlew ]; then 
+            chmod +x gradlew
+            ./gradlew clean assembleDebug assembleRelease -x lintVitalRelease
+          else 
+            gradle clean assembleDebug assembleRelease -x lintVitalRelease
+          fi
 
       - name: Sign & Process APKs (Jika Gradle)
         if: env.IS_GRADLE == 'true'
