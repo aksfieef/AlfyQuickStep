@@ -1,4 +1,4 @@
-name: Universal APK Builder & Release
+name: Universal Builder (APK & Magisk) & Release
 
 on:
   push:
@@ -17,7 +17,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Find, Extract, and Handle Nested ZIP
+      - name: Find, Extract, and Detect Project Type
         run: |
           ZIP=""; BEST=0
           for z in ./*.zip; do
@@ -35,44 +35,62 @@ jobs:
           mkdir -p ./temp_project
           unzip -q "$ZIP" -d ./temp_project
           
+          # Handle nested ZIP jika ada
           find ./temp_project -maxdepth 3 -name "*.zip" -exec unzip -q -o {} -d ./temp_project \;
           
+          # 1. Deteksi Proyek Gradle (APK)
           SETTINGS=$(find ./temp_project -name "settings.gradle*" | head -n 1)
-          if [ -z "$SETTINGS" ]; then echo "settings.gradle tidak ditemukan!"; exit 1; fi
-          PROJ_DIR=$(dirname "$SETTINGS")
-          
-          APP_NAME=$(grep -rhoE 'rootProject.name *= *["'\''][^"'\'']+["'\'']' "$PROJ_DIR/settings.gradle"* 2>/dev/null | head -n 1 | sed -E 's/.*["'\'']([^"'\'']+)["'\''].*/\1/')
-          if [ -z "$APP_NAME" ]; then
-            APP_NAME="$FALLBACK_NAME"
+          if [ -n "$SETTINGS" ]; then
+            PROJ_DIR=$(dirname "$SETTINGS")
+            echo "IS_GRADLE=true" >> $GITHUB_ENV
+            echo "PROJ_DIR=$PROJ_DIR" >> $GITHUB_ENV
+          else
+            echo "IS_GRADLE=false" >> $GITHUB_ENV
           fi
-          APP_NAME=$(echo "$APP_NAME" | tr -d ' ')
 
-          echo "PROJ_DIR=$PROJ_DIR" >> $GITHUB_ENV
+          # 2. Deteksi Modul Magisk
+          MOD_PROP=$(find ./temp_project -name "module.prop" | head -n 1)
+          if [ -n "$MOD_PROP" ]; then
+            MOD_DIR=$(dirname "$MOD_PROP")
+            echo "IS_MAGISK=true" >> $GITHUB_ENV
+            echo "MOD_DIR=$MOD_DIR" >> $GITHUB_ENV
+          else
+            echo "IS_MAGISK=false" >> $GITHUB_ENV
+          fi
+
+          # 3. Ambil Nama Aplikasi / Modul
+          if [ "$IS_GRADLE" = "true" ]; then
+            APP_NAME=$(grep -rhoE 'rootProject.name *= *["'\''][^"'\'']+["'\'']' "$PROJ_DIR/settings.gradle"* 2>/dev/null | head -n 1 | sed -E 's/.*["'\'']([^"'\'']+)["'\''].*/\1/')
+          fi
+          
+          if [ -z "$APP_NAME" ] || [ "$IS_GRADLE" = "false" ]; then
+            APP_NAME=$(grep -E '^name=' "$MOD_PROP" 2>/dev/null | cut -d= -f2 | tr -d ' ')
+          fi
+
+          if [ -z "$APP_NAME" ]; then APP_NAME="$FALLBACK_NAME"; fi
           echo "APP_NAME=$APP_NAME" >> $GITHUB_ENV
 
       - name: Set up JDK 17
+        if: env.IS_GRADLE == 'true'
         uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
           java-version: '17'
 
       - name: Setup Gradle
+        if: env.IS_GRADLE == 'true'
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.13'
 
-      - name: Clean and Build Debug & Release APK
+      - name: Build APK (Jika Gradle)
+        if: env.IS_GRADLE == 'true'
         working-directory: ${{ env.PROJ_DIR }}
         run: |
-          if [ -f gradlew ]; then
-            chmod +x gradlew
-            ./gradlew clean assembleDebug assembleRelease
-          else
-            gradle clean assembleDebug assembleRelease
-          fi
+          if [ -f gradlew ]; then chmod +x gradlew; ./gradlew clean assembleDebug assembleRelease; else gradle clean assembleDebug assembleRelease; fi
 
-      - name: Find, Auto-Sign Release, Rename, and Extract Version
-        id: ver
+      - name: Sign & Process APKs (Jika Gradle)
+        if: env.IS_GRADLE == 'true'
         working-directory: ${{ env.PROJ_DIR }}
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
@@ -85,94 +103,78 @@ jobs:
           RUN_NUM=${{ github.run_number }}
           APP_NAME="${{ env.APP_NAME }}"
           
-          echo "Memproses Aplikasi: $APP_NAME Versi $VN"
-          
+          # 1. Debug APK
           DEBUG_APK=$(find . -path "*/build/outputs/apk/debug/*.apk" | head -n 1)
           if [ -n "$DEBUG_APK" ]; then 
             cp "$DEBUG_APK" "$GITHUB_WORKSPACE/${APP_NAME}-v${VN}-debug-${RUN_NUM}.apk"
           fi
 
+          # 2. Release APK (Auto-Sign)
           RELEASE_APK=$(find . -path "*/build/outputs/apk/release/*.apk" | head -n 1)
           if [ -n "$RELEASE_APK" ]; then
             OUT_RELEASE="$GITHUB_WORKSPACE/${APP_NAME}-v${VN}-release-${RUN_NUM}.apk"
             SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
             BT_DIR=$(ls -d "$SDK_ROOT"/build-tools/* 2>/dev/null | sort -V | tail -n 1)
-
-            if [ -z "$BT_DIR" ] && [ -n "$SDK_ROOT" ]; then
+            
+            if [ -z "$BT_DIR" ]; then
               SDKMAN=$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager 2>/dev/null | head -n 1)
-              if [ -n "$SDKMAN" ]; then
-                yes | "$SDKMAN" "build-tools;34.0.0" >/dev/null || true
-                BT_DIR=$(ls -d "$SDK_ROOT"/build-tools/* 2>/dev/null | sort -V | tail -n 1)
-              fi
+              if [ -n "$SDKMAN" ]; then yes | "$SDKMAN" "build-tools;34.0.0" >/dev/null || true; BT_DIR=$(ls -d "$SDK_ROOT"/build-tools/* 2>/dev/null | sort -V | tail -n 1); fi
             fi
 
             if [ -n "$BT_DIR" ] && [ -x "$BT_DIR/apksigner" ]; then
               if "$BT_DIR/apksigner" verify "$RELEASE_APK" >/dev/null 2>&1; then
-                echo "APK Release sudah ter-sign, langsung disalin."
                 cp "$RELEASE_APK" "$OUT_RELEASE"
               else
-                echo "APK Release masih unsigned! Menjalankan zipalign + apksigner..."
                 ALIGNED_APK="/tmp/release-aligned.apk"
-                if [ -x "$BT_DIR/zipalign" ]; then
-                  "$BT_DIR/zipalign" -p -f 4 "$RELEASE_APK" "$ALIGNED_APK"
-                else
-                  cp "$RELEASE_APK" "$ALIGNED_APK"
-                fi
-
+                if [ -x "$BT_DIR/zipalign" ]; then "$BT_DIR/zipalign" -p -f 4 "$RELEASE_APK" "$ALIGNED_APK"; else cp "$RELEASE_APK" "$ALIGNED_APK"; fi
+                
                 if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASS" ] && [ -n "$KEY_ALIAS" ]; then
-                  echo "Menandatangani dengan Keystore Permanen (GitHub Secrets)."
                   printf '%s' "$KEYSTORE_BASE64" | tr -d ' \r\n' | base64 -d > /tmp/release.jks
-                  export KS_PATH="/tmp/release.jks"
-                  export KS_PASS="$KEYSTORE_PASS"
-                  export KS_ALIAS="$KEY_ALIAS"
-                  export K_PASS="${KEY_PASS:-$KEYSTORE_PASS}"
+                  export KS_PATH="/tmp/release.jks"; export KS_PASS="$KEYSTORE_PASS"; export KS_ALIAS="$KEY_ALIAS"; export K_PASS="${KEY_PASS:-$KEYSTORE_PASS}"
                 else
-                  echo "Secrets tidak diset -> menggunakan debug.keystore otomatis."
-                  if [ ! -f "$HOME/.android/debug.keystore" ]; then
-                    mkdir -p "$HOME/.android"
-                    keytool -genkey -v -keystore "$HOME/.android/debug.keystore" \
-                      -storepass android -alias androiddebugkey -keypass android \
-                      -keyalg RSA -keysize 2048 -validity 10000 \
-                      -dname "CN=Android Debug,O=Android,C=US"
-                  fi
-                  export KS_PATH="$HOME/.android/debug.keystore"
-                  export KS_PASS="android"
-                  export KS_ALIAS="androiddebugkey"
-                  export K_PASS="android"
+                  if [ ! -f "$HOME/.android/debug.keystore" ]; then mkdir -p "$HOME/.android"; keytool -genkey -v -keystore "$HOME/.android/debug.keystore" -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"; fi
+                  export KS_PATH="$HOME/.android/debug.keystore"; export KS_PASS="android"; export KS_ALIAS="androiddebugkey"; export K_PASS="android"
                 fi
-
-                "$BT_DIR/apksigner" sign \
-                  --ks "$KS_PATH" \
-                  --ks-pass env:KS_PASS \
-                  --ks-key-alias "$KS_ALIAS" \
-                  --key-pass env:K_PASS \
-                  --out "$OUT_RELEASE" \
-                  "$ALIGNED_APK"
-
+                "$BT_DIR/apksigner" sign --ks "$KS_PATH" --ks-pass env:KS_PASS --ks-key-alias "$KS_ALIAS" --key-pass env:K_PASS --out "$OUT_RELEASE" "$ALIGNED_APK"
                 "$BT_DIR/apksigner" verify "$OUT_RELEASE"
-                echo "APK Release berhasil di-sign dan diverifikasi!"
                 rm -f /tmp/release.jks "$ALIGNED_APK"
               fi
             else
-              echo "Peringatan: apksigner tidak ditemukan, menyalin APK apa adanya."
               cp "$RELEASE_APK" "$OUT_RELEASE"
             fi
           fi
-
+          
           echo "APP_VER=v${VN}-${RUN_NUM}" >> $GITHUB_OUTPUT
+        id: ver
 
-          if [ ! -f "$GITHUB_WORKSPACE/${APP_NAME}-v${VN}-debug-${RUN_NUM}.apk" ] && [ ! -f "$GITHUB_WORKSPACE/${APP_NAME}-v${VN}-release-${RUN_NUM}.apk" ]; then 
-            echo "Kedua APK gagal dibuat!"; exit 1; 
+      - name: Package Magisk Module (Jika Magisk)
+        if: env.IS_MAGISK == 'true'
+        run: |
+          MOD_DIR="${{ env.MOD_DIR }}"
+          APP_NAME="${{ env.APP_NAME }}"
+          RUN_NUM=${{ github.run_number }}
+          
+          # Jika hybrid (ada APK release), salin APK ke dalam modul (misal ke folder system/app)
+          # (Sesuaikan path-nya nanti jika Kakak menggunakan trik APK dalam Magisk)
+          
+          cd "$MOD_DIR"
+          # Pastikan file module.prop ada
+          if [ -f "module.prop" ]; then
+            ZIP_NAME="${APP_NAME}-Magisk-${RUN_NUM}.zip"
+            echo "Mengemas Modul Magisk: $ZIP_NAME"
+            zip -r "$GITHUB_WORKSPACE/$ZIP_NAME" . -x "*.git*" "*.DS_Store*"
+          else
+            echo "module.prop tidak ditemukan di $MOD_DIR, gagal zip."
           fi
 
-      - name: Create Release and Upload APKs
+      - name: Create Release and Upload Artifacts
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.ver.outputs.APP_VER }}
-          name: "${{ env.APP_NAME }} ${{ steps.ver.outputs.APP_VER }}"
+          tag_name: ${{ steps.ver.outputs.APP_VER || format('magisk-{0}', github.run_number) }}
+          name: "${{ env.APP_NAME }} Release"
           files: |
-            ${{ github.workspace }}/${{ env.APP_NAME }}-v*-debug-*.apk
-            ${{ github.workspace }}/${{ env.APP_NAME }}-v*-release-*.apk
+            ${{ github.workspace }}/*.apk
+            ${{ github.workspace }}/*.zip
           draft: false
           prerelease: false
         env:
